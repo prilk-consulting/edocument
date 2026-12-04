@@ -539,35 +539,43 @@ class PEPPOLGenerator:
 
 		tax_total = ET.SubElement(self.root, f"{{{self.namespaces['cac']}}}TaxTotal")
 
-		# Use invoice.total_taxes_and_charges for total TaxAmount (already correctly calculated after discount)
 		# Credit notes: use abs() since PEPPOL CreditNote expects positive values
-		total_tax = flt(self.invoice.total_taxes_and_charges, 2)
+		total_tax = self._vat_total()
 		if self.document_type == "CreditNote":
 			total_tax = abs(total_tax)
 		tax_amount = ET.SubElement(tax_total, f"{{{self.namespaces['cbc']}}}TaxAmount")
 		tax_amount.text = f"{total_tax:.2f}"
 		tax_amount.set("currencyID", self.invoice.currency)
 
-		# Group taxes by (category_code, rate)
-		# O items are not subject to VAT - no rate needed; E items require rate=0
+		# Group taxes by (category_code, rate). A document-level charge belongs to the group of its
+		# category like a line does, or that group is missing or short (BR-S-08, BR-Z-01, BR-Z-08...).
+		taxed_amounts = [
+			(
+				self.get_vat_category_code(self.invoice, item=item),
+				self._get_item_tax_rate(item),
+				item.net_amount,
+			)
+			for item in self.invoice.items
+		] + [
+			(self.get_vat_category_code(self.invoice, tax=tax), tax.rate, tax.tax_amount)
+			for tax in self._document_charges()
+		]
 		tax_groups = {}
-		for item in self.invoice.items:
-			category_code = self.get_vat_category_code(self.invoice, item=item)
-
+		for category_code, tax_rate, net_amount in taxed_amounts:
 			# O is not subject to VAT - no rate; E is exempt with rate=0
 			if category_code == "O":
 				rate = None
 			elif category_code == "E":
 				rate = 0
 			else:
-				rate = self._get_item_tax_rate(item) or 0
+				rate = tax_rate or 0
 
 			key = (category_code, rate)
 
 			if key not in tax_groups:
 				tax_groups[key] = {"taxable_amount": 0, "tax_amount": 0}
 
-			net_amount = flt(item.net_amount)
+			net_amount = flt(net_amount)
 			if self.document_type == "CreditNote":
 				net_amount = abs(net_amount)
 			item_tax_amount = net_amount * (rate or 0) / 100
@@ -809,45 +817,59 @@ class PEPPOLGenerator:
 			scheme_id.text = "VAT"
 
 		# Handle document-level charges (AllowanceCharge with ChargeIndicator=true)
-		for tax in self.invoice.taxes:
-			if tax.charge_type == "Actual" and tax.tax_amount != 0:
-				allowance_charge = ET.SubElement(self.root, f"{{{self.namespaces['cac']}}}AllowanceCharge")
+		for tax in self._document_charges():
+			allowance_charge = ET.SubElement(self.root, f"{{{self.namespaces['cac']}}}AllowanceCharge")
 
-				charge_indicator = ET.SubElement(
-					allowance_charge, f"{{{self.namespaces['cbc']}}}ChargeIndicator"
-				)
-				charge_indicator.text = "true"
+			charge_indicator = ET.SubElement(allowance_charge, f"{{{self.namespaces['cbc']}}}ChargeIndicator")
+			charge_indicator.text = "true"
 
-				if tax.description:
-					reason = ET.SubElement(
-						allowance_charge, f"{{{self.namespaces['cbc']}}}AllowanceChargeReason"
-					)
-					reason.text = tax.description
+			if tax.description:
+				reason = ET.SubElement(allowance_charge, f"{{{self.namespaces['cbc']}}}AllowanceChargeReason")
+				reason.text = tax.description
 
-				# Amount
-				charge_amt = (
-					abs(flt(tax.tax_amount, 2))
-					if self.document_type == "CreditNote"
-					else flt(tax.tax_amount, 2)
-				)
-				amount = ET.SubElement(allowance_charge, f"{{{self.namespaces['cbc']}}}Amount")
-				amount.text = f"{charge_amt:.2f}"
-				amount.set("currencyID", self.invoice.currency)
+			# Amount
+			charge_amt = (
+				abs(flt(tax.tax_amount, 2)) if self.document_type == "CreditNote" else flt(tax.tax_amount, 2)
+			)
+			amount = ET.SubElement(allowance_charge, f"{{{self.namespaces['cbc']}}}Amount")
+			amount.text = f"{charge_amt:.2f}"
+			amount.set("currencyID", self.invoice.currency)
 
-				# Tax Category (BR-32: always required on AllowanceCharge)
-				tax_category = ET.SubElement(allowance_charge, f"{{{self.namespaces['cac']}}}TaxCategory")
+			# Tax Category (BR-32: always required on AllowanceCharge)
+			tax_category = ET.SubElement(allowance_charge, f"{{{self.namespaces['cac']}}}TaxCategory")
 
-				category_code = self.get_vat_category_code(self.invoice, tax=tax)
+			category_code = self.get_vat_category_code(self.invoice, tax=tax)
 
-				category_id = ET.SubElement(tax_category, f"{{{self.namespaces['cbc']}}}ID")
-				category_id.text = category_code
+			category_id = ET.SubElement(tax_category, f"{{{self.namespaces['cbc']}}}ID")
+			category_id.text = category_code
 
-				tax_percent = ET.SubElement(tax_category, f"{{{self.namespaces['cbc']}}}Percent")
-				tax_percent.text = str(flt(tax.rate or 0, 2))
+			tax_percent = ET.SubElement(tax_category, f"{{{self.namespaces['cbc']}}}Percent")
+			tax_percent.text = str(flt(tax.rate or 0, 2))
 
-				tax_scheme = ET.SubElement(tax_category, f"{{{self.namespaces['cac']}}}TaxScheme")
-				scheme_id = ET.SubElement(tax_scheme, f"{{{self.namespaces['cbc']}}}ID")
-				scheme_id.text = "VAT"
+			tax_scheme = ET.SubElement(tax_category, f"{{{self.namespaces['cac']}}}TaxScheme")
+			scheme_id = ET.SubElement(tax_scheme, f"{{{self.namespaces['cbc']}}}ID")
+			scheme_id.text = "VAT"
+
+	def _document_charges(self) -> list:
+		"""`Actual` rows of the taxes table, which go out as document-level charges (BG-21) and not as VAT.
+
+		A row booked to a Tax account is VAT even when `Actual`: merging the taxes of several
+		delivery notes or POS invoices turns VAT rows into fixed amounts.
+		"""
+		return [
+			tax
+			for tax in self.invoice.taxes
+			if tax.charge_type == "Actual"
+			and tax.tax_amount != 0
+			and frappe.get_cached_value("Account", tax.account_head, "account_type") != "Tax"
+		]
+
+	def _document_charge_total(self) -> float:
+		return flt(sum(tax.tax_amount for tax in self._document_charges()), 2)
+
+	def _vat_total(self) -> float:
+		"""Total VAT (BT-110): the taxes table without its document-level charges."""
+		return flt(flt(self.invoice.total_taxes_and_charges) - self._document_charge_total(), 2)
 
 	def _set_totals(self):
 		# Set monetary totals using ERPNext values directly
@@ -871,20 +893,26 @@ class PEPPOLGenerator:
 		line_total.text = f"{inv_total:.2f}"
 		line_total.set("currencyID", self.invoice.currency)
 
+		charge_total = self._document_charge_total()
+		if is_credit:
+			charge_total = abs(charge_total)
+
 		# Tax Exclusive Amount (BT-109) - Invoice total amount without VAT
-		# This equals LineExtensionAmount - AllowanceTotalAmount = net_total (after discount, before tax)
+		# This equals LineExtensionAmount - AllowanceTotalAmount + ChargeTotalAmount (BR-CO-13),
+		# where net_total is the first two (after discount, before tax)
+		tax_exclusive = flt(inv_net_total + charge_total, 2)
 		tax_exclusive_amount = ET.SubElement(legal_total, f"{{{self.namespaces['cbc']}}}TaxExclusiveAmount")
-		tax_exclusive_amount.text = f"{inv_net_total:.2f}"
+		tax_exclusive_amount.text = f"{tax_exclusive:.2f}"
 		tax_exclusive_amount.set("currencyID", self.invoice.currency)
 
 		# Tax Inclusive Amount (BT-112) = Tax Exclusive + total VAT. Derive it from the rounded
 		# parts instead of reading grand_total, so it still reconciles when the invoice carries
 		# sub-cent (3-decimal) amounts whose independent 2-decimal roundings no longer add up
 		# (BR-CO-15).
-		total_tax = flt(self.invoice.total_taxes_and_charges, 2)
+		total_tax = self._vat_total()
 		if is_credit:
 			total_tax = abs(total_tax)
-		tax_inclusive = flt(inv_net_total + total_tax, 2)
+		tax_inclusive = flt(tax_exclusive + total_tax, 2)
 		tax_inclusive_amount = ET.SubElement(legal_total, f"{{{self.namespaces['cbc']}}}TaxInclusiveAmount")
 		tax_inclusive_amount.text = f"{tax_inclusive:.2f}"
 		tax_inclusive_amount.set("currencyID", self.invoice.currency)
@@ -896,20 +924,11 @@ class PEPPOLGenerator:
 		allowance_total.text = f"{flt(allowance_amount, 2):.2f}"
 		allowance_total.set("currencyID", self.invoice.currency)
 
-		# Charge Total Amount (BT-108) - Sum of charges on document level
+		# Charge Total Amount (BT-108) - Sum of charges on document level, 0.00 if none
 		# Must come AFTER AllowanceTotalAmount per XSD schema order
-		actual_charge_total = sum(tax.tax_amount for tax in self.invoice.taxes if tax.charge_type == "Actual")
-		if is_credit:
-			actual_charge_total = abs(actual_charge_total)
-		if actual_charge_total:
-			charge_total = ET.SubElement(legal_total, f"{{{self.namespaces['cbc']}}}ChargeTotalAmount")
-			charge_total.text = f"{flt(actual_charge_total, 2):.2f}"
-			charge_total.set("currencyID", self.invoice.currency)
-		else:
-			# Always add ChargeTotalAmount (set to 0.00 if no charges)
-			charge_total = ET.SubElement(legal_total, f"{{{self.namespaces['cbc']}}}ChargeTotalAmount")
-			charge_total.text = "0.00"
-			charge_total.set("currencyID", self.invoice.currency)
+		charge_total_amount = ET.SubElement(legal_total, f"{{{self.namespaces['cbc']}}}ChargeTotalAmount")
+		charge_total_amount.text = f"{charge_total:.2f}"
+		charge_total_amount.set("currencyID", self.invoice.currency)
 
 		# Prepaid Amount (BT-113) - already-paid portion, measured against the rounded total due
 		# (what the customer actually owes) so partially-paid invoices with a rounding adjustment
