@@ -2,6 +2,7 @@
 # See license.txt
 
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import frappe
 from frappe.utils.data import flt
@@ -322,3 +323,112 @@ class TestLineExtensionReconciliation(TestCase):
 		# An invoice deduction line (negative amount) keeps its sign and still reconciles.
 		amounts = self._assert_reconciles([_Item(1, 100.005), _Item(2, -10.005)], 90.00)
 		self.assertLess(amounts[2], 0)
+
+
+def _build_charges_and_totals(invoice, document_type="Invoice"):
+	"""Run the generator steps a document-level charge feeds -- AllowanceCharge, TaxTotal and
+	LegalMonetaryTotal -- against a stand-in invoice and return the root element."""
+	generator = PEPPOLGenerator.__new__(PEPPOLGenerator)
+	generator.invoice = invoice
+	generator.document_type = document_type
+	generator.root = ET.Element("Root")
+	generator._add_allowances_charges()
+	generator._add_tax_totals()
+	generator._set_totals()
+	return generator.root
+
+
+class TestDocumentLevelCharges(TestCase):
+	"""An `Actual` row of the taxes table, such as a rental deposit booked to a balance-sheet
+	account, is emitted as a document-level charge (BG-21). It is no VAT: it belongs in the
+	amount without VAT and in the VAT breakdown of its category, but not in the VAT total."""
+
+	def _invoice(self, sign=1):
+		rent = SimpleNamespace(
+			item_code="_Test Rent", item_tax_template=None, income_account=None, net_amount=sign * 180
+		)
+		vat = SimpleNamespace(
+			charge_type="On Net Total", account_head="_Test VAT", rate=21, tax_amount=sign * 37.8
+		)
+		deposit = SimpleNamespace(
+			charge_type="Actual",
+			account_head="_Test Deposit",
+			description="Deposit",
+			rate=0,
+			tax_amount=sign * 217.8,
+		)
+		return SimpleNamespace(
+			total=sign * 180,
+			net_total=sign * 180,
+			total_taxes_and_charges=sign * 255.6,
+			grand_total=sign * 435.6,
+			rounded_total=sign * 435.6,
+			outstanding_amount=sign * 435.6,
+			discount_amount=0,
+			additional_discount_percentage=0,
+			tax_category=None,
+			taxes_and_charges=None,
+			currency="EUR",
+			items=[rent],
+			taxes=[vat, deposit],
+		)
+
+	def _assert_charge_outside_vat(self, root):
+		legal_total = root.find(f"{{{CAC}}}LegalMonetaryTotal")
+		tax_total = root.find(f"{{{CAC}}}TaxTotal")
+		breakdown = {
+			subtotal.find(f"{{{CAC}}}TaxCategory/{{{CBC}}}ID").text: (
+				_amount(subtotal, "TaxableAmount"),
+				_amount(subtotal, "TaxAmount"),
+			)
+			for subtotal in tax_total.findall(f"{{{CAC}}}TaxSubtotal")
+		}
+		charges = [
+			(_amount(charge, "Amount"), charge.find(f"{{{CAC}}}TaxCategory/{{{CBC}}}ID").text)
+			for charge in root.findall(f"{{{CAC}}}AllowanceCharge")
+		]
+
+		# BR-CO-12: the charges add up to the charge total, in the category of their breakdown group.
+		self.assertEqual(charges, [(217.8, "Z")])
+		self.assertEqual(_amount(legal_total, "ChargeTotalAmount"), 217.8)
+		# BR-CO-13: amount without VAT = lines - allowances + charges.
+		self.assertEqual(_amount(legal_total, "TaxExclusiveAmount"), 397.8)
+		# BR-CO-14: the VAT total is the sum of the breakdown, which holds no deposit.
+		self.assertEqual(_amount(tax_total, "TaxAmount"), 37.8)
+		# BR-Z-01, BR-Z-08: the zero-rated charge has a breakdown group covering its amount.
+		self.assertEqual(breakdown, {"S": (180.0, 37.8), "Z": (217.8, 0.0)})
+		# BR-CO-15, BR-CO-16: the amount due is unchanged.
+		self.assertEqual(_amount(legal_total, "TaxInclusiveAmount"), 435.6)
+		self.assertEqual(_amount(legal_total, "PayableAmount"), 435.6)
+
+	def test_charge_is_outside_the_vat_total(self):
+		self._assert_charge_outside_vat(_build_charges_and_totals(self._invoice()))
+
+	def test_credit_note_charge_uses_absolute_values(self):
+		self._assert_charge_outside_vat(
+			_build_charges_and_totals(self._invoice(sign=-1), document_type="CreditNote")
+		)
+
+	def test_actual_row_on_a_tax_account_stays_vat(self):
+		# Merging the taxes of several delivery notes turns the VAT row into a fixed amount.
+		invoice = self._invoice()
+		invoice.taxes[0].charge_type = "Actual"
+		invoice.taxes.pop()
+		invoice.total_taxes_and_charges = 37.8
+		invoice.grand_total = invoice.rounded_total = invoice.outstanding_amount = 217.8
+
+		get_cached_value = frappe.get_cached_value
+
+		def account_type(doctype, name, *args, **kwargs):
+			if doctype == "Account":
+				return "Tax" if name == "_Test VAT" else None
+			return get_cached_value(doctype, name, *args, **kwargs)
+
+		with patch("frappe.get_cached_value", side_effect=account_type):
+			root = _build_charges_and_totals(invoice)
+
+		legal_total = root.find(f"{{{CAC}}}LegalMonetaryTotal")
+		self.assertEqual(root.findall(f"{{{CAC}}}AllowanceCharge"), [])
+		self.assertEqual(_amount(legal_total, "ChargeTotalAmount"), 0.0)
+		self.assertEqual(_amount(legal_total, "TaxExclusiveAmount"), 180.0)
+		self.assertEqual(_amount(root.find(f"{{{CAC}}}TaxTotal"), "TaxAmount"), 37.8)
